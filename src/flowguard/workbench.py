@@ -1,0 +1,205 @@
+"""Cooling-loop operations shared by CLI and HTTP."""
+
+from flowguard.baseline.service import build as build_baseline
+from flowguard.dispatch.service import dispatch as dispatch_orders
+from flowguard.dispatch.service import grouped as grouped_orders
+from flowguard.drift.service import evaluate
+from flowguard.evidence.service import build as build_evidence
+from flowguard.evidence.service import policies as policy_availability
+from flowguard.intake.contracts import digest, integer, key, object_fields
+from flowguard.intake.service import configure as configure_loop
+from flowguard.intake.service import inventory, receive, record_key
+from flowguard.ledger.service import Ledger
+
+
+def required(raw, *names, optional=()):
+    object_fields(raw, set(names), {"generation", *optional})
+
+
+def request_generation(raw):
+    if "generation" not in raw:
+        return None
+    return integer(raw["generation"], "generation", 0, 2**53 - 1)
+
+
+def configure(state, raw):
+    required(raw, "config")
+    candidate = configure_loop(raw["config"])
+    if candidate == state.configuration:
+        return {"loop": candidate["loop"], "status": "unchanged"}
+    if state.configuration is not None:
+        raise ValueError("one ledger serves exactly one cooling loop")
+    state.configuration = candidate
+    return {"loop": candidate["loop"], "status": "configured"}
+
+
+def upload(state, raw):
+    required(raw, "receipt")
+    receipt = receive(raw["receipt"], state.must_configure())
+    previous = state.latest_receipt(receipt["source"], receipt["zone"])
+    if previous is not None:
+        if receipt["generation"] == previous["generation"]:
+            if receipt["digest"] != previous["digest"]:
+                raise ValueError("same source generation carries different samples")
+            receipt = previous
+        elif receipt["generation"] < previous["generation"]:
+            raise ValueError("receipt is older than the stored source generation")
+    state.receipts[record_key(receipt)] = receipt
+    return {
+        "source": receipt["source"],
+        "zone": receipt["zone"],
+        "generation": receipt["generation"],
+        "header_generation": receipt["header_generation"],
+        "digest": receipt["digest"],
+        "samples": len(receipt["rows"]),
+    }
+
+
+def baseline(state, raw):
+    required(raw, "source", "measurement_generation")
+    record = build_baseline(
+        state.must_configure(), list(state.receipts.values()),
+        raw["source"], raw["measurement_generation"])
+    state.baselines[record["digest"]] = record
+    return {
+        "digest": record["digest"],
+        "source": record["source"],
+        "generation": record["generation"],
+        "profiles": record["profiles"],
+    }
+
+
+def diagnosis(state, raw):
+    required(raw, "event_generation", optional=("baseline",))
+    candidates = list(state.baselines.values())
+    if "baseline" in raw:
+        candidates = [
+            record for record in candidates
+            if record["digest"] == raw["baseline"]
+        ]
+    if len(candidates) != 1:
+        raise ValueError("diagnose requires exactly one selected baseline")
+    record = evaluate(
+        state.must_configure(), candidates[0],
+        list(state.receipts.values()), list(state.receipts.values()),
+        raw["event_generation"])
+    state.diagnoses[record["digest"]] = record
+    bundle = build_evidence(record)
+    state.evidence[bundle["digest"]] = bundle
+    return {
+        "digest": record["digest"],
+        "evidence": bundle["digest"],
+        "common_group": record["common_group"],
+        "common_offset_possible": record["common_offset_possible"],
+        "findings": record["findings"],
+        "policies": policy_availability(bundle),
+    }
+
+
+def dispatch(state, raw):
+    required(raw, "request", "diagnosis")
+    request = key(raw["request"], "request")
+    fingerprint = digest({"diagnosis": raw["diagnosis"]})
+    prior = state.requests.get(request)
+    if prior is not None:
+        if prior["fingerprint"] != fingerprint:
+            raise ValueError("dispatch request was already used for another diagnosis")
+        return prior["result"]
+    diagnosis_record = state.diagnoses.get(raw["diagnosis"])
+    if diagnosis_record is None:
+        raise ValueError("unknown diagnosis")
+    bundles = [
+        bundle for bundle in state.evidence.values()
+        if bundle["diagnosis"] == diagnosis_record["digest"]
+    ]
+    if len(bundles) != 1:
+        raise ValueError("diagnosis has no unique evidence bundle")
+    bundle = bundles[0]
+    orders = dispatch_orders(bundle, diagnosis_record, request)
+    for ticket, order in orders.items():
+        state.orders[ticket] = order
+    result = {
+        "request": request,
+        "scope": "uniform",
+        "evidence": bundle["digest"],
+        "diagnosis": diagnosis_record["digest"],
+        "header_generation": bundle["header_generation"],
+        "orders": sorted(orders),
+        "zones": grouped_orders(orders.values()),
+    }
+    state.active = {
+        "request": request,
+        "scope": "uniform",
+        "evidence": bundle["digest"],
+        "diagnosis": diagnosis_record["digest"],
+        "orders": sorted(orders),
+        "header_generation": bundle["header_generation"],
+    }
+    state.requests[request] = {"fingerprint": fingerprint, "result": result}
+    return result
+
+
+class Workbench:
+    MUTATIONS = {
+        "configure": configure,
+        "upload": upload,
+        "baseline": baseline,
+        "diagnose": diagnosis,
+        "dispatch": dispatch,
+    }
+    READS = {"status", "diagnosis", "evidence", "orders", "inventory",
+             "history", "integrity"}
+
+    def __init__(self, database):
+        self.ledger = Ledger(database)
+
+    def routes(self):
+        return sorted([*self.MUTATIONS, *self.READS])
+
+    def execute(self, action, data):
+        if not isinstance(data, dict):
+            raise ValueError("request payload must be an object")
+        if action in self.MUTATIONS:
+            return self.ledger.apply(
+                action, lambda state: self.MUTATIONS[action](state, data),
+                expected_generation=request_generation(data))
+        state = self.ledger.state()
+        if action == "status":
+            object_fields(data, set())
+            return state.describe()
+        if action == "diagnosis":
+            required(data, "diagnosis")
+            record = state.diagnoses.get(data["diagnosis"])
+            if record is None:
+                raise ValueError("unknown diagnosis")
+            return record
+        if action == "evidence":
+            required(data, "evidence")
+            record = state.evidence.get(data["evidence"])
+            if record is None:
+                raise ValueError("unknown evidence bundle")
+            return record
+        if action == "orders":
+            object_fields(data, set(), {"request"})
+            records = list(state.orders.values())
+            if "request" in data:
+                records = [
+                    record for record in records
+                    if record["request"] == data["request"]
+                ]
+            return {"orders": grouped_orders(records),
+                    "active_zones": sorted({
+                        row["zone"] for row in records
+                        if row["status"] == "active"
+                    })}
+        if action == "inventory":
+            object_fields(data, set())
+            return inventory(
+                list(state.receipts.values()), state.must_configure())
+        if action == "history":
+            object_fields(data, set(), {"after", "limit"})
+            return self.ledger.history(**data)
+        if action == "integrity":
+            object_fields(data, set())
+            return state.integrity_check()
+        raise ValueError(f"unknown operation: {action}")

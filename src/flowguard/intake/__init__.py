@@ -1,0 +1,1 @@
+"""Cooling-loop sample intake."""

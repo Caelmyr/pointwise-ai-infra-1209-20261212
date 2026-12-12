@@ -1,0 +1,1 @@
+"""Cooling-loop invariant diagnosis."""

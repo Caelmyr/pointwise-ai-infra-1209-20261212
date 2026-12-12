@@ -1,0 +1,10 @@
+[project]
+name = "flowguard"
+version = "0.1.0"
+description = "Cooling-loop drift diagnosis and zoned work orders"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
