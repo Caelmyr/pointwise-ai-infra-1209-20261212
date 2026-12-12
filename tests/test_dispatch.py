@@ -12,14 +12,25 @@ class TestDispatch(WorkbenchTest):
         self.assertEqual(orders["zones"]["north"][0]["kind"], "flow-diversion")
         self.assertEqual(orders["zones"]["south"][0]["status"], "active")
 
-    def test_mixed_diagnosis_is_not_dispatched_by_uniform_policy(self):
+    def test_mixed_diagnosis_is_dispatched_by_fixed_adoption_policy(self):
         _, _, orders, mixed = self.mixed_event()
-        with self.assertRaisesRegex(ValueError, "adoption policy"):
+        adopted = self.send("dispatch", request="post-clamp",
+                            diagnosis=mixed["digest"])
+        self.assertEqual(adopted["policy"], "header-release")
+        self.assertEqual(adopted["covered_zones"], ["north", "south"])
+        self.assertEqual(adopted["retained_zones"], [])
+        current = self.send("orders", request="post-clamp")
+        self.assertEqual(current["active_zones"], [])
+        # Every previous diversion order is superseded by one atomic dispatch.
+        prior = self.send("orders", request="event-orders")
+        self.assertEqual(prior["active_zones"], [])
+        self.assertEqual(orders["zones"]["north"][0]["status"], "active")
+
+    def test_adoption_policy_is_not_a_request_field(self):
+        _, _, _, mixed = self.mixed_event()
+        with self.assertRaisesRegex(ValueError, "unexpected fields"):
             self.send("dispatch", request="post-clamp",
-                      diagnosis=mixed["digest"])
-        current = self.send("orders", request="event-orders")
-        self.assertEqual(current["active_zones"], ["north", "south"])
-        self.assertEqual(current["orders"], orders["zones"])
+                      diagnosis=mixed["digest"], policy="zone-partition")
 
     def test_zone_scope_builder_can_make_policy_specific_order(self):
         _, _, _, mixed = self.mixed_event()

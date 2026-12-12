@@ -14,13 +14,23 @@ class TestWorkbench(WorkbenchTest):
         self.assertEqual(current["active_zones"], ["north", "south"])
         self.assertEqual(current["orders"], orders["zones"])
 
-    def test_mixed_event_refusal_preserves_initial_active_orders(self):
+    def test_mixed_event_supersedes_initial_active_orders_atomically(self):
         _, _, _, mixed = self.mixed_event()
-        with self.assertRaisesRegex(ValueError, "adoption policy"):
-            self.send("dispatch", request="post-clamp",
-                      diagnosis=mixed["digest"])
-        self.assertEqual(self.send("orders")["active_zones"],
-                         ["north", "south"])
+        adopted = self.send("dispatch", request="post-clamp",
+                            diagnosis=mixed["digest"])
+        self.assertEqual(adopted["policy"], "header-release")
+        self.assertEqual(self.send("orders")["active_zones"], [])
+        status = self.send("status")
+        self.assertEqual(status["active"]["policy"], "header-release")
+        self.assertEqual(status["active"]["measurement_generation"], 2)
+        self.assertEqual(status["obligations"][0]["zone"], "south")
+
+    def test_failed_dispatch_leaves_active_orders_untouched(self):
+        _, diagnosis, _ = self.initial_event()
+        before = self.send("orders")
+        with self.assertRaises(ValueError):
+            self.send("dispatch", request="missing", diagnosis="no-such-digest")
+        self.assertEqual(self.send("orders"), before)
 
     def test_dispatch_request_replay_is_idempotent(self):
         _, diagnosis, first = self.initial_event()

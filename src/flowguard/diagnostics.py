@@ -69,19 +69,24 @@ def demo(workbench):
         "dispatch", request="event-orders", diagnosis=first["digest"])
     send("upload", receipt=receipt("north", "clamp", 2, 2, 100, 1000))
     mixed = send("diagnose", event_generation=2, baseline=base["digest"])
-    policy_failure = None
-    try:
-        send("dispatch", request="post-clamp", diagnosis=mixed["digest"])
-    except ValueError as error:
-        policy_failure = str(error)
+    adopted = send(
+        "dispatch", request="post-clamp", diagnosis=mixed["digest"])
     restarted = Workbench(workbench.ledger.storage.path)
+    orders = restarted.execute("orders", {})
+    status = restarted.execute("status", {})
     return {
         "baseline": base,
         "initial_diagnosis": first,
         "initial_orders": initial_orders,
         "mixed_diagnosis": mixed,
-        "policy_failure": policy_failure,
-        "restart_orders": restarted.execute("orders", {}),
+        "adopted_policy": adopted["policy"],
+        "adopted_scope": adopted["covered_zones"],
+        "adopted_orders": adopted["zones"],
+        "cancelled_orders": adopted["cancelled_orders"],
+        "obligations": adopted["obligations"],
+        "restart_orders": orders,
+        "restart_active": status["active"],
+        "restart_obligations": status["obligations"],
     }
 
 
@@ -98,6 +103,7 @@ def observation_chunks(rows):
 def fuzz(size, rounds, seed):
     rng = random.Random(seed)
     baseline_digest = None
+    adoption = None
     for _ in range(rounds):
         with TemporaryDirectory() as directory:
             work = Workbench(Path(directory) / "fuzz.db")
@@ -126,12 +132,26 @@ def fuzz(size, rounds, seed):
             record = work.execute("diagnose", {
                 "event_generation": 2, "baseline": base["digest"],
             })["result"]
+            orders = work.execute("dispatch", {
+                "request": "fuzz-mixed", "diagnosis": record["digest"],
+            })["result"]
+            adoption = {
+                "policy": orders["policy"],
+                "covered": orders["covered_zones"],
+                "retained": orders["retained_zones"],
+                "obligations": [row["zone"] for row in orders["obligations"]],
+                "header_generation": orders["header_generation"],
+                "measurement_generation": orders["measurement_generation"],
+            }
         if baseline_digest is None:
             baseline_digest = record["digest"]
+            expected_adoption = adoption
         if record["digest"] != baseline_digest:
             raise ValueError("sample grouping changed the drift diagnosis")
+        if adoption != expected_adoption:
+            raise ValueError("sample grouping changed the adopted work orders")
     return {"trials": rounds, "size": size, "seed": seed,
-            "digest": baseline_digest}
+            "digest": baseline_digest, "adoption": adoption}
 
 
 def bench(size, repeats):

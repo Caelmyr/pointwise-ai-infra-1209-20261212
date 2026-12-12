@@ -1,8 +1,9 @@
 """Cooling-loop operations shared by CLI and HTTP."""
 
 from flowguard.baseline.service import build as build_baseline
-from flowguard.dispatch.service import dispatch as dispatch_orders
+from flowguard.dispatch.service import adopted as dispatch_orders
 from flowguard.dispatch.service import grouped as grouped_orders
+from flowguard.dispatch.service import supersede as supersede_orders
 from flowguard.drift.service import evaluate
 from flowguard.evidence.service import build as build_evidence
 from flowguard.evidence.service import policies as policy_availability
@@ -10,6 +11,7 @@ from flowguard.intake.contracts import digest, integer, key, object_fields
 from flowguard.intake.service import configure as configure_loop
 from flowguard.intake.service import inventory, receive, record_key
 from flowguard.ledger.service import Ledger
+from flowguard.policy import ADOPTION_POLICY
 
 
 def required(raw, *names, optional=()):
@@ -93,13 +95,41 @@ def diagnosis(state, raw):
         "common_offset_possible": record["common_offset_possible"],
         "findings": record["findings"],
         "policies": policy_availability(bundle),
+        "adoption_policy": ADOPTION_POLICY,
     }
+
+
+def current_diagnosis(state, record):
+    """Refuse a diagnosis that no longer follows from stored evidence.
+
+    The ledger keeps immutable receipts, so a diagnosis recorded before a
+    later independent recheck is stale: its findings no longer match what
+    the same baseline and receipts produce.  Work orders must bind to the
+    handle that describes the current evidence and pump-header generation.
+    """
+    baseline = state.baselines.get(record["baseline"])
+    if baseline is None:
+        raise ValueError("diagnosis cites a baseline that is not stored")
+    current_header = max(
+        (receipt["header_generation"] for receipt in state.receipts.values()),
+        default=record["header_generation"])
+    if record["header_generation"] != current_header:
+        raise ValueError("diagnosis uses a stale pump-header generation")
+    reproduced = evaluate(
+        state.must_configure(), baseline, list(state.receipts.values()),
+        list(state.receipts.values()), record["generation"])
+    if reproduced["digest"] != record["digest"]:
+        raise ValueError("diagnosis is stale for the stored evidence")
+    return reproduced
 
 
 def dispatch(state, raw):
     required(raw, "request", "diagnosis")
     request = key(raw["request"], "request")
-    fingerprint = digest({"diagnosis": raw["diagnosis"]})
+    fingerprint = digest({
+        "diagnosis": raw["diagnosis"],
+        "policy": ADOPTION_POLICY,
+    })
     prior = state.requests.get(request)
     if prior is not None:
         if prior["fingerprint"] != fingerprint:
@@ -108,6 +138,7 @@ def dispatch(state, raw):
     diagnosis_record = state.diagnoses.get(raw["diagnosis"])
     if diagnosis_record is None:
         raise ValueError("unknown diagnosis")
+    current_diagnosis(state, diagnosis_record)
     bundles = [
         bundle for bundle in state.evidence.values()
         if bundle["diagnosis"] == diagnosis_record["digest"]
@@ -115,25 +146,70 @@ def dispatch(state, raw):
     if len(bundles) != 1:
         raise ValueError("diagnosis has no unique evidence bundle")
     bundle = bundles[0]
-    orders = dispatch_orders(bundle, diagnosis_record, request)
-    for ticket, order in orders.items():
+    outcome = dispatch_orders(bundle, diagnosis_record, request)
+    new_orders = outcome["orders"]
+    cancelled = supersede_orders(
+        state.orders, new_orders, outcome["covered_zones"])
+    for ticket, order in new_orders.items():
+        if ticket in state.orders and state.orders[ticket] != order:
+            raise ValueError("work-order ticket already exists with other content")
         state.orders[ticket] = order
+
+    obligations = {}
+    for obligation in outcome["obligations"]:
+        obligations[obligation["zone"]] = {
+            "zone": obligation["zone"],
+            "status": obligation["status"],
+            "reason": obligation["reason"],
+            "evidence": bundle["digest"],
+            "diagnosis": diagnosis_record["digest"],
+            "header_generation": obligation["header_generation"],
+            "measurement_generation": obligation["measurement_generation"],
+        }
+    for zone, existing in state.obligations.items():
+        if zone in obligations or existing["status"] != "open":
+            continue
+        if f"clamp:{zone}" in bundle["sources"]:
+            existing["status"] = "satisfied"
+            existing["satisfied_by"] = bundle["digest"]
+    state.obligations.update(obligations)
+
     result = {
         "request": request,
-        "scope": "uniform",
+        "policy": outcome["policy"],
+        "scope": "uniform" if outcome["policy"] == "uniform" else "adopted",
         "evidence": bundle["digest"],
         "diagnosis": diagnosis_record["digest"],
+        "baseline": bundle["baseline"],
         "header_generation": bundle["header_generation"],
-        "orders": sorted(orders),
-        "zones": grouped_orders(orders.values()),
+        "measurement_generation": bundle["generation"],
+        "covered_zones": list(outcome["covered_zones"]),
+        "retained_zones": list(outcome["retained_zones"]),
+        "orders": sorted(new_orders),
+        "cancelled_orders": sorted(cancelled),
+        "zones": grouped_orders(new_orders.values()),
+        "obligations": [
+            {
+                "zone": record["zone"],
+                "status": record["status"],
+                "reason": record["reason"],
+            }
+            for record in sorted(
+                obligations.values(), key=lambda row: row["zone"])
+        ],
     }
     state.active = {
         "request": request,
-        "scope": "uniform",
+        "policy": outcome["policy"],
+        "scope": result["scope"],
         "evidence": bundle["digest"],
         "diagnosis": diagnosis_record["digest"],
-        "orders": sorted(orders),
+        "orders": sorted(new_orders),
         "header_generation": bundle["header_generation"],
+        "measurement_generation": bundle["generation"],
+        "covered_zones": list(outcome["covered_zones"]),
+        "retained_zones": list(outcome["retained_zones"]),
+        "obligations": [record["zone"] for record in obligations.values()],
     }
     state.requests[request] = {"fingerprint": fingerprint, "result": result}
     return result
@@ -187,11 +263,20 @@ class Workbench:
                     record for record in records
                     if record["request"] == data["request"]
                 ]
-            return {"orders": grouped_orders(records),
-                    "active_zones": sorted({
-                        row["zone"] for row in records
-                        if row["status"] == "active"
-                    })}
+            active = [
+                record for record in records if record["status"] == "active"
+            ]
+            return {
+                "orders": grouped_orders(records),
+                "active_zones": sorted({row["zone"] for row in active}),
+                "active_orders": sorted(row["ticket"] for row in active),
+                "policy": state.active.get("policy", ADOPTION_POLICY)
+                if state.active else ADOPTION_POLICY,
+                "header_generation": (
+                    state.active.get("header_generation")
+                    if state.active else None),
+                "obligations": state.open_obligations(),
+            }
         if action == "inventory":
             object_fields(data, set())
             return inventory(

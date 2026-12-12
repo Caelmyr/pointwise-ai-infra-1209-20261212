@@ -17,6 +17,9 @@ class WorkOrder:
     diagnosis: str
     header_generation: int
     sources: dict
+    policy: str = "uniform"
+    measurement_generation: int = 0
+    superseded_by: str | None = None
 
     def content(self):
         return {
@@ -31,6 +34,9 @@ class WorkOrder:
             "diagnosis": self.diagnosis,
             "header_generation": self.header_generation,
             "sources": dict(sorted(self.sources.items())),
+            "policy": self.policy,
+            "measurement_generation": self.measurement_generation,
+            "superseded_by": self.superseded_by,
         }
 
     def as_record(self):
@@ -43,6 +49,19 @@ class WorkOrder:
                  "status", "evidence", "diagnosis", "header_generation",
                  "sources")
         content = {name: record[name] for name in names}
-        if digest(content) != record["digest"]:
+        # Records written before the adoption policy existed carry only the
+        # base fields; their checksum therefore covers only those fields.
+        for name, default in (
+                ("policy", "uniform"), ("measurement_generation", 0),
+                ("superseded_by", None)):
+            if name in record:
+                content[name] = record[name]
+            else:
+                content[name] = default
+        covered = {
+            name: value for name, value in content.items()
+            if name in record
+        }
+        if digest(covered) != record["digest"]:
             raise ValueError("work-order checksum is invalid")
         return cls(**content)

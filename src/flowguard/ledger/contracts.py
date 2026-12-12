@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 import json
 from flowguard.intake.contracts import canonical
+from flowguard.policy import ADOPTION_POLICY
 
 
 class Conflict(ValueError):
@@ -20,6 +21,7 @@ class LedgerState:
     orders: dict = field(default_factory=dict)
     requests: dict = field(default_factory=dict)
     active: dict = field(default_factory=dict)
+    obligations: dict = field(default_factory=dict)
 
     def content(self):
         return {
@@ -31,6 +33,7 @@ class LedgerState:
             "orders": self.orders,
             "requests": self.requests,
             "active": self.active,
+            "obligations": self.obligations,
         }
 
     def encode(self):
@@ -74,16 +77,29 @@ class LedgerState:
             if order["status"] == "active"
         ]
 
+    def open_obligations(self):
+        return [
+            dict(record, zone=zone)
+            for zone, record in sorted(self.obligations.items())
+            if record["status"] == "open"
+        ]
+
     def active_binding(self):
         if not self.active:
             return None
         return {
             "request": self.active["request"],
+            "policy": self.active.get("policy", "uniform"),
             "scope": self.active["scope"],
             "evidence": self.active["evidence"],
             "diagnosis": self.active["diagnosis"],
             "orders": list(self.active["orders"]),
             "header_generation": self.active["header_generation"],
+            "measurement_generation": self.active.get(
+                "measurement_generation"),
+            "covered_zones": list(self.active.get("covered_zones", [])),
+            "retained_zones": list(self.active.get("retained_zones", [])),
+            "obligations": list(self.active.get("obligations", [])),
         }
 
     def describe(self):
@@ -107,6 +123,8 @@ class LedgerState:
             "orders": len(self.orders),
             "active_orders": len(self.active_orders()),
             "active": active,
+            "obligations": self.open_obligations(),
+            "adoption_policy": ADOPTION_POLICY,
             "requests": sorted(self.requests),
         }
 
@@ -127,8 +145,26 @@ class LedgerState:
                 problems.append(f"missing evidence for order {order['ticket']}")
             if order["diagnosis"] not in self.diagnoses:
                 problems.append(f"missing diagnosis for order {order['ticket']}")
+            replacement = order.get("superseded_by")
+            if replacement is not None and replacement not in self.orders:
+                problems.append(
+                    f"superseded order points at a missing ticket: {order['ticket']}")
+        for zone, obligation in self.obligations.items():
+            if obligation["evidence"] not in self.evidence:
+                problems.append(
+                    f"obligation for {zone} cites missing evidence")
+            if obligation["status"] not in {"open", "satisfied"}:
+                problems.append(f"obligation for {zone} has a bad status")
+            if (obligation["status"] == "satisfied"
+                    and obligation.get("satisfied_by") not in self.evidence):
+                problems.append(
+                    f"satisfied obligation for {zone} cites missing evidence")
         if self.active:
             for ticket in self.active["orders"]:
                 if ticket not in self.orders:
                     problems.append(f"active order record missing: {ticket}")
+            if self.active["evidence"] not in self.evidence:
+                problems.append("active binding cites missing evidence")
+            if self.active["diagnosis"] not in self.diagnoses:
+                problems.append("active binding cites missing diagnosis")
         return {"healthy": not problems, "problems": problems}
